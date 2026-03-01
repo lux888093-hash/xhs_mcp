@@ -12,7 +12,7 @@ import requests
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 
 from ..core.config import XHSConfig
 from ..core.browser import ChromeDriverManager
@@ -327,164 +327,504 @@ class XHSClient:
             # 即使等待失败，也继续后续流程
     
     async def _fill_note_content(self, note: XHSNote) -> None:
-        """填写笔记内容"""
+        """Fill note title/content/topics."""
         driver = self.browser_manager.driver
         wait = WebDriverWait(driver, 15)
-        
-        # 初始化content_filler（如果还没初始化）
+
         if not self.content_filler:
             self.content_filler = XHSContentFiller(self.browser_manager)
-        
-        await asyncio.sleep(2)  # 等待上传完成
-        
-        # 填写标题
+
+        await asyncio.sleep(2)
+
+        # Fill title
         try:
-            logger.info("✏️ 填写标题...")
+            logger.info("Filling title...")
             title = clean_text_for_browser(truncate_text(note.title, 20))
-            
-            # 尝试多个标题选择器
+            title_cn = "\u6807\u9898"
+
             title_selectors = [
                 ".d-text",
-                "[placeholder*='标题']",
+                f"[placeholder*='{title_cn}']",
+                "[placeholder*='title']",
                 "[placeholder*='title']",
                 "input[type='text']",
                 ".title-input",
                 ".input"
             ]
-            
+
             title_input = None
             for selector in title_selectors:
                 try:
                     title_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
                     if title_input.is_displayed():
-                        logger.info(f"✅ 找到标题输入框: {selector}")
+                        logger.info(f"Title input found: {selector}")
                         break
-                except:
+                except Exception:
                     continue
-            
+
             if not title_input:
-                raise PublishError("无法找到标题输入框", publish_step="查找标题输入框")
-            
+                raise PublishError("Title input not found", publish_step="Find title input")
+
             title_input.clear()
             title_input.send_keys(title)
-            logger.info(f"✅ 标题已填写: {title}")
-            
+            logger.info(f"Title filled: {title}")
+
         except Exception as e:
-            raise PublishError(f"填写标题失败: {str(e)}", publish_step="填写标题") from e
-        
-        # 填写内容
+            raise PublishError(f"Fill title failed: {str(e)}", publish_step="Fill title") from e
+
+        # Fill content
         try:
-            logger.info("📝 填写内容...")
-            
-            # 尝试多个内容选择器
-            content_selectors = [
-                ".ql-editor",
-                "[placeholder*='内容']",
-                "[placeholder*='content']",
-                "textarea",
-                ".content-input",
-                ".editor"
-            ]
-            
-            content_input = None
-            for selector in content_selectors:
-                try:
-                    content_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
-                    if content_input.is_displayed():
-                        logger.info(f"✅ 找到内容输入框: {selector}")
-                        break
-                except:
-                    continue
-            
+            logger.info("Filling content...")
+            content_input, locator = self._find_content_input_robust()
             if not content_input:
-                raise PublishError("无法找到内容输入框", publish_step="查找内容输入框")
-            
-            content_input.clear()
-            
-            # 处理内容，支持换行
-            from selenium.webdriver.common.keys import Keys
-            cleaned_content = clean_text_for_browser(note.content)
-            
-            # 分段输入，正确处理换行
-            lines = cleaned_content.split('\n')
+                raise PublishError("Content input not found", publish_step="Find content input")
+
+            logger.info(f"Content input found: {locator}")
+            success = await self._fill_content_with_fallback(content_input, note.content)
+            if not success:
+                raise PublishError("Content fill verification failed", publish_step="Fill content")
+
+            logger.info("Content filled")
+
+        except Exception as e:
+            raise PublishError(f"Fill content failed: {str(e)}", publish_step="Fill content") from e
+
+        # Switch back before topic automation/search
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+        # Fill topics
+        if note.topics and len(note.topics) > 0:
+            try:
+                logger.info(f"Filling topics: {note.topics}")
+                success = await self.content_filler.fill_topics(note.topics)
+                if success:
+                    logger.info("Topics filled")
+                else:
+                    logger.warning("Topic fill failed, continue")
+            except Exception as e:
+                logger.warning(f"Topic fill error: {e}, continue")
+        else:
+            logger.info("No topics provided")
+
+        await asyncio.sleep(2)
+
+    def _find_content_input_robust(self):
+        """Find content input in default document and iframe contexts."""
+        driver = self.browser_manager.driver
+        body_cn = "\u6b63\u6587"
+        content_cn = "\u5185\u5bb9"
+
+        selectors = [
+            ".ql-editor",
+            "[contenteditable='true']",
+            "div[contenteditable='plaintext-only']",
+            "div[role='textbox']",
+            "textarea",
+            ".editor-content",
+            ".public-DraftEditor-content",
+            "[class*='editor'][contenteditable='true']",
+            "[class*='content'][contenteditable='true']",
+            f"[placeholder*='{body_cn}']",
+            f"[placeholder*='{content_cn}']",
+            "[placeholder*='content']",
+            "[placeholder*='content']",
+            f"[aria-label*='{body_cn}']",
+            f"[aria-label*='{content_cn}']",
+            "[aria-label*='content']",
+            "[aria-label*='content']",
+        ]
+
+        def search_current_context():
+            for selector in selectors:
+                try:
+                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
+                except Exception:
+                    continue
+
+                for element in elements:
+                    if self._is_usable_content_input(element):
+                        return element, selector
+            return None, ""
+
+        # 1) default content
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+        element, selector = search_current_context()
+        if element:
+            return element, selector
+
+        # 2) first-level iframes
+        try:
+            iframes = driver.find_elements(By.TAG_NAME, 'iframe')
+        except Exception:
+            iframes = []
+
+        for idx, iframe in enumerate(iframes):
+            try:
+                driver.switch_to.default_content()
+                driver.switch_to.frame(iframe)
+
+                element, selector = search_current_context()
+                if element:
+                    return element, f"iframe[{idx}]::{selector}"
+
+                # 3) one nested level
+                subframes = driver.find_elements(By.TAG_NAME, 'iframe')
+                for sub_idx, subframe in enumerate(subframes):
+                    try:
+                        driver.switch_to.frame(subframe)
+                        element, selector = search_current_context()
+                        if element:
+                            return element, f"iframe[{idx}]/iframe[{sub_idx}]::{selector}"
+                        driver.switch_to.parent_frame()
+                    except Exception:
+                        try:
+                            driver.switch_to.parent_frame()
+                        except Exception:
+                            pass
+                        continue
+            except Exception:
+                continue
+
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+        return None, ""
+
+    def _is_usable_content_input(self, element) -> bool:
+        """Check if element can be used as content editor."""
+        try:
+            if not element.is_displayed() or not element.is_enabled():
+                return False
+
+            tag_name = (element.tag_name or '').lower()
+            if tag_name in {'textarea', 'input'}:
+                input_type = (element.get_attribute('type') or '').lower()
+                return input_type not in {'hidden', 'file'}
+
+            contenteditable = (element.get_attribute('contenteditable') or '').lower()
+            role = (element.get_attribute('role') or '').lower()
+            return contenteditable in {'true', 'plaintext-only'} or role == 'textbox'
+        except StaleElementReferenceException:
+            return False
+        except Exception:
+            return False
+
+    def _read_content_input_text(self, element) -> str:
+        """Read text from textarea/input/contenteditable."""
+        accessors = [
+            lambda: element.get_attribute('value'),
+            lambda: element.text,
+            lambda: element.get_attribute('textContent'),
+            lambda: element.get_attribute('innerText'),
+        ]
+        for fn in accessors:
+            try:
+                value = fn()
+                if value:
+                    return value
+            except Exception:
+                continue
+        return ''
+
+    async def _fill_content_with_fallback(self, content_input, content: str) -> bool:
+        """Keyboard fill first, then JS fallback for rich editors."""
+        from selenium.webdriver.common.keys import Keys
+
+        cleaned_content = clean_text_for_browser(content)
+        lines = cleaned_content.splitlines()
+        if not lines:
+            lines = [cleaned_content]
+
+        # Method 1: keyboard input
+        try:
+            content_input.click()
+            await asyncio.sleep(0.2)
+
+            try:
+                content_input.clear()
+            except Exception:
+                pass
+
+            content_input.send_keys(Keys.CONTROL + 'a')
+            await asyncio.sleep(0.1)
+            content_input.send_keys(Keys.DELETE)
+            await asyncio.sleep(0.2)
+
             for i, line in enumerate(lines):
                 content_input.send_keys(line)
                 if i < len(lines) - 1:
                     content_input.send_keys(Keys.ENTER)
-                await asyncio.sleep(0.1)  # 短暂等待
-            
-            logger.info("✅ 内容已填写")
-            
+                await asyncio.sleep(0.05)
+
+            await asyncio.sleep(0.3)
+            current_text = self._read_content_input_text(content_input)
+            if current_text and (
+                cleaned_content[:20] in current_text
+                or len(current_text) >= max(20, int(len(cleaned_content) * 0.5))
+            ):
+                return True
         except Exception as e:
-            raise PublishError(f"填写内容失败: {str(e)}", publish_step="填写内容") from e
-        
-        # 填写话题
-        if note.topics and len(note.topics) > 0:
-            try:
-                logger.info(f"🏷️ 开始填写话题: {note.topics}")
-                success = await self.content_filler.fill_topics(note.topics)
-                if success:
-                    logger.info("✅ 话题填写成功")
-                else:
-                    logger.warning("⚠️ 话题填写失败，但继续发布流程")
-            except Exception as e:
-                logger.warning(f"⚠️ 话题填写出错: {e}，继续发布流程")
-        else:
-            logger.info("📋 没有话题需要填写")
-        
-        await asyncio.sleep(2)
-    
-    async def _submit_note(self, note: XHSNote) -> XHSPublishResult:
-        """提交发布笔记"""
-        driver = self.browser_manager.driver
-        
+            logger.warning(f"Keyboard content fill failed, try JS fallback: {e}")
+
+        # Method 2: JS injection
         try:
-            logger.info("🚀 点击发布按钮...")
-            
-            # 尝试多个发布按钮选择器
-            publish_selectors = [
-                ".publishBtn",
-                "[class*='publish']",
-                "button[type='submit']",
-                "//button[contains(text(), '发布')]",
-                "//button[contains(text(), '提交')]"
-            ]
-            
-            submit_btn = None
-            for selector in publish_selectors:
-                try:
-                    if selector.startswith("//"):
-                        submit_btn = driver.find_element(By.XPATH, selector)
-                    else:
-                        submit_btn = driver.find_element(By.CSS_SELECTOR, selector)
-                    
-                    if submit_btn.is_displayed() and submit_btn.is_enabled():
-                        logger.info(f"✅ 找到发布按钮: {selector}")
-                        break
-                except:
-                    continue
-            
+            script = """
+            const el = arguments[0];
+            const text = arguments[1] || '';
+            const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+            el.focus();
+            const tag = (el.tagName || '').toLowerCase();
+            if (tag === 'textarea' || tag === 'input') {
+              el.value = text;
+            } else if (el.isContentEditable || (el.getAttribute('contenteditable') || '').toLowerCase() !== 'false') {
+              const html = esc(text).split(String.fromCharCode(10)).join('<br>');
+              el.innerHTML = html || '<br>';
+            } else {
+              el.textContent = text;
+            }
+
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+            """
+            self.browser_manager.driver.execute_script(script, content_input, cleaned_content)
+            await asyncio.sleep(0.3)
+
+            current_text = self._read_content_input_text(content_input)
+            return bool(current_text and (cleaned_content[:20] in current_text or len(current_text) > 0))
+        except Exception as e:
+            logger.error(f"JS content fill failed: {e}")
+            return False
+
+    async def _submit_note(self, note: XHSNote) -> XHSPublishResult:
+
+
+        """Submit note publish action."""
+        driver = self.browser_manager.driver
+
+        try:
+            logger.info("Clicking bottom publish button...")
+            submit_btn, selector = self._find_bottom_publish_button()
             if not submit_btn:
-                raise PublishError("无法找到发布按钮", publish_step="查找发布按钮")
-            
-            submit_btn.click()
-            logger.info("✅ 发布按钮已点击")
-            await asyncio.sleep(3)
-            
+                raise PublishError("Bottom publish button not found", publish_step="Submit note")
+
+            logger.info(f"Bottom publish button selected by: {selector}")
+            self._safe_click(submit_btn)
+            await asyncio.sleep(1.5)
+
+            # Some accounts require a second confirmation dialog
+            self._handle_publish_confirmation_dialog()
+            await asyncio.sleep(1.5)
+
             current_url = driver.current_url
-            logger.info(f"📍 发布后页面URL: {current_url}")
-            
+            logger.info(f"URL after publish click: {current_url}")
+
             return XHSPublishResult(
                 success=True,
-                message=f"笔记发布成功！标题: {note.title}",
+                message=f"Note submitted: {note.title}",
                 note_title=note.title,
                 final_url=current_url
             )
-            
+
         except Exception as e:
-            raise PublishError(f"点击发布按钮失败: {str(e)}", publish_step="提交发布") from e
+            raise PublishError(f"Click publish failed: {str(e)}", publish_step="Submit note") from e
+
+    def _find_bottom_publish_button(self):
+        """Find bottom primary publish button and avoid left sidebar publish-note button."""
+        driver = self.browser_manager.driver
+        driver.switch_to.default_content()
+
+        try:
+            driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        except Exception:
+            pass
+
+        publish_text = "发布"
+        publish_note_text = "发布笔记"
+
+        candidates = []
+        seen_ids = set()
+
+        xpath_selectors = [
+            f"//button[normalize-space()='{publish_text}']",
+            f"//*[@role='button' and normalize-space()='{publish_text}']",
+            f"//*[contains(@class, 'publish') and normalize-space()='{publish_text}']",
+            f"//*[contains(@class, 'btn') and normalize-space()='{publish_text}']",
+            f"//*[self::button or self::div or self::span or self::a][contains(normalize-space(), '{publish_text}') and not(contains(normalize-space(), '{publish_note_text}'))]",
+        ]
+        css_selectors = [
+            ".publishBtn",
+            "button[type='submit']",
+        ]
+
+        for selector in xpath_selectors:
+            try:
+                elements = driver.find_elements(By.XPATH, selector)
+                for element in elements:
+                    element_id = getattr(element, "id", None)
+                    if element_id and element_id in seen_ids:
+                        continue
+                    if self._is_bottom_publish_candidate(element):
+                        candidates.append((element, selector, self._publish_button_score(element)))
+                        if element_id:
+                            seen_ids.add(element_id)
+            except Exception:
+                continue
+
+        for selector in css_selectors:
+            try:
+                elements = driver.find_elements(By.CSS_SELECTOR, selector)
+                for element in elements:
+                    element_id = getattr(element, "id", None)
+                    if element_id and element_id in seen_ids:
+                        continue
+                    if self._is_bottom_publish_candidate(element):
+                        candidates.append((element, selector, self._publish_button_score(element)))
+                        if element_id:
+                            seen_ids.add(element_id)
+            except Exception:
+                continue
+
+        if not candidates:
+            return None, ""
+
+        candidates.sort(key=lambda x: x[2], reverse=True)
+        return candidates[0][0], candidates[0][1]
+
+    def _is_bottom_publish_candidate(self, element) -> bool:
+        """Filter candidate elements to the real bottom publish button."""
+        try:
+            if not element.is_displayed() or not element.is_enabled():
+                return False
+
+            text_value = (element.text or "").strip().replace("\n", "").replace(" ", "")
+            if not text_value:
+                text_value = (element.get_attribute("innerText") or "").strip().replace("\n", "").replace(" ", "")
+
+            publish_text = "发布"
+            publish_now_text = "立即发布"
+            publish_note_text = "发布笔记"
+
+            if publish_note_text in text_value:
+                return False
+            if text_value not in {publish_text, publish_now_text}:
+                return False
+
+            rect = element.rect or {}
+            x = float(rect.get("x", 0))
+            y = float(rect.get("y", 0))
+            w = float(rect.get("width", 0))
+            h = float(rect.get("height", 0))
+            if w < 40 or h < 24:
+                return False
+
+            viewport_h = float(self.browser_manager.driver.execute_script(
+                "return window.innerHeight || document.documentElement.clientHeight || 0;"
+            ) or 0)
+            viewport_w = float(self.browser_manager.driver.execute_script(
+                "return window.innerWidth || document.documentElement.clientWidth || 0;"
+            ) or 0)
+
+            # Exclude sidebar area and prefer lower page action bar
+            if x < max(220, viewport_w * 0.2) and y < viewport_h * 0.7:
+                return False
+            if y < viewport_h * 0.45:
+                return False
+
+            return True
+        except StaleElementReferenceException:
+            return False
+        except Exception:
+            return False
+
+    def _publish_button_score(self, element) -> float:
+        """Score candidates by proximity to bottom center."""
+        try:
+            rect = element.rect or {}
+            x = float(rect.get("x", 0))
+            y = float(rect.get("y", 0))
+            w = float(rect.get("width", 0))
+            h = float(rect.get("height", 0))
+
+            viewport_h = float(self.browser_manager.driver.execute_script(
+                "return window.innerHeight || document.documentElement.clientHeight || 0;"
+            ) or 0)
+            viewport_w = float(self.browser_manager.driver.execute_script(
+                "return window.innerWidth || document.documentElement.clientWidth || 0;"
+            ) or 0)
+
+            center_x = x + w / 2
+            center_y = y + h / 2
+            center_distance = abs(center_x - viewport_w / 2)
+            bottom_distance = abs(center_y - viewport_h * 0.92)
+
+            return 2000 - bottom_distance - center_distance * 0.3 + y * 0.1
+        except Exception:
+            return 0.0
+
+    def _safe_click(self, element) -> None:
+        """Try native click first, then JS click fallback."""
+        driver = self.browser_manager.driver
+        try:
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+                element
+            )
+        except Exception:
+            pass
+
+        try:
+            element.click()
+            return
+        except Exception:
+            pass
+
+        driver.execute_script("arguments[0].click();", element)
+
+    def _handle_publish_confirmation_dialog(self) -> bool:
+        """Handle optional publish confirmation dialog."""
+        driver = self.browser_manager.driver
+
+        confirm_publish_text = "确认发布"
+        confirm_text = "确认"
+        ok_text = "确定"
+        continue_publish_text = "继续发布"
+
+        confirm_xpaths = [
+            f"//div[@role='dialog']//button[normalize-space()='{confirm_publish_text}']",
+            f"//div[@role='dialog']//button[normalize-space()='{confirm_text}']",
+            f"//div[@role='dialog']//button[normalize-space()='{ok_text}']",
+            f"//div[@role='dialog']//button[normalize-space()='{continue_publish_text}']",
+            f"//button[normalize-space()='{confirm_publish_text}']",
+            f"//button[normalize-space()='{confirm_text}']",
+            f"//button[normalize-space()='{ok_text}']",
+            f"//button[normalize-space()='{continue_publish_text}']",
+        ]
+
+        for selector in confirm_xpaths:
+            try:
+                buttons = driver.find_elements(By.XPATH, selector)
+                for button in buttons:
+                    if button.is_displayed() and button.is_enabled():
+                        self._safe_click(button)
+                        logger.info(f"Handled publish confirmation dialog: {selector}")
+                        return True
+            except Exception:
+                continue
+        return False
 
     @handle_exception
+
+
     async def upload_files_only(self, note: XHSNote) -> dict:
         """
         仅上传文件，不填写内容和发布
@@ -579,119 +919,87 @@ class XHSClient:
             )
     
     async def _fill_note_content_existing(self) -> None:
-        """填写已上传文件的笔记内容（从用户输入获取）"""
+        """Check staged publish page state (title + content input available)."""
         driver = self.browser_manager.driver
         wait = WebDriverWait(driver, 15)
-        
-        await asyncio.sleep(2)  # 等待页面稳定
-        
-        # 由于这是分阶段操作，内容需要从页面现有的输入框获取或提示用户
-        # 这里先做基础检查，确保页面状态正常
+
+        await asyncio.sleep(2)
+
         try:
-            # 检查标题输入框是否存在
+            title_cn = "\u6807\u9898"
             title_selectors = [
                 ".d-text",
-                "[placeholder*='标题']",
+                f"[placeholder*='{title_cn}']",
+                "[placeholder*='title']",
                 "[placeholder*='title']",
                 "input[type='text']",
                 ".title-input",
                 ".input"
             ]
-            
+
             title_input = None
             for selector in title_selectors:
                 try:
                     title_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
                     if title_input.is_displayed():
-                        logger.info(f"✅ 确认标题输入框可用: {selector}")
+                        logger.info(f"Title input available: {selector}")
                         break
-                except:
+                except Exception:
                     continue
-            
+
             if not title_input:
-                raise PublishError("无法找到标题输入框", publish_step="检查标题输入框")
-            
-            # 检查内容输入框是否存在
-            content_selectors = [
-                ".ql-editor",
-                "[placeholder*='内容']",
-                "[placeholder*='content']",
-                "textarea",
-                ".content-input",
-                ".editor"
-            ]
-            
-            content_input = None
-            for selector in content_selectors:
-                try:
-                    content_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
-                    if content_input.is_displayed():
-                        logger.info(f"✅ 确认内容输入框可用: {selector}")
-                        break
-                except:
-                    continue
-            
+                raise PublishError("Title input not found", publish_step="Check title input")
+
+            content_input, locator = self._find_content_input_robust()
             if not content_input:
-                raise PublishError("无法找到内容输入框", publish_step="检查内容输入框")
-            
-            logger.info("✅ 页面状态正常，标题和内容输入框都可用")
-            
+                raise PublishError("Content input not found", publish_step="Check content input")
+
+            logger.info(f"Content input available: {locator}")
+            logger.info("Page state validated: title/content inputs ready")
+
+            try:
+                driver.switch_to.default_content()
+            except Exception:
+                pass
+
         except Exception as e:
-            raise PublishError(f"页面状态检查失败: {str(e)}", publish_step="检查页面状态") from e
-    
+            raise PublishError(f"Page state check failed: {str(e)}", publish_step="Check page state") from e
+
     async def _submit_note_existing(self) -> XHSPublishResult:
-        """提交发布已准备好的笔记"""
+
+        """Submit staged note after upload/content fill."""
         driver = self.browser_manager.driver
-        
+
         try:
-            logger.info("🚀 检查发布按钮状态...")
-            
-            # 尝试多个发布按钮选择器
-            publish_selectors = [
-                ".publishBtn",
-                "[class*='publish']",
-                "button[type='submit']",
-                "//button[contains(text(), '发布')]",
-                "//button[contains(text(), '提交')]"
-            ]
-            
-            submit_btn = None
-            for selector in publish_selectors:
-                try:
-                    if selector.startswith("//"):
-                        submit_btn = driver.find_element(By.XPATH, selector)
-                    else:
-                        submit_btn = driver.find_element(By.CSS_SELECTOR, selector)
-                    
-                    if submit_btn.is_displayed() and submit_btn.is_enabled():
-                        logger.info(f"✅ 确认发布按钮可用: {selector}")
-                        break
-                except:
-                    continue
-            
+            logger.info("Checking bottom publish button...")
+            submit_btn, selector = self._find_bottom_publish_button()
             if not submit_btn:
-                raise PublishError("无法找到可用的发布按钮", publish_step="检查发布按钮")
-            
-            # 点击发布
-            submit_btn.click()
-            logger.info("✅ 发布按钮已点击")
-            await asyncio.sleep(3)
-            
+                raise PublishError("Bottom publish button not available", publish_step="Submit note")
+
+            logger.info(f"Bottom publish button selected by: {selector}")
+            self._safe_click(submit_btn)
+            await asyncio.sleep(1.5)
+
+            self._handle_publish_confirmation_dialog()
+            await asyncio.sleep(1.5)
+
             current_url = driver.current_url
-            logger.info(f"📍 发布后页面URL: {current_url}")
-            
+            logger.info(f"URL after publish click: {current_url}")
+
             return XHSPublishResult(
                 success=True,
-                message="笔记发布成功！",
-                note_title="已发布",
+                message="Note submitted",
+                note_title="submitted",
                 final_url=current_url
             )
-            
+
         except Exception as e:
-            raise PublishError(f"提交发布失败: {str(e)}", publish_step="提交发布") from e
+            raise PublishError(f"Submit note failed: {str(e)}", publish_step="Submit note") from e
 
 
-    # ==================== 数据采集功能 ====================
+    # ==================== Data Collection ====================
+
+
     
     @handle_exception
     async def collect_creator_data(self, date: Optional[str] = None) -> Dict[str, Any]:

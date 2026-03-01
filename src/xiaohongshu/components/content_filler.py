@@ -213,29 +213,50 @@ class XHSContentFiller(IContentFiller):
     
     async def _find_content_editor(self):
         """
-        查找内容编辑器
-        
+        查找内容编辑器（尝试多个选择器）
+
         Returns:
             内容编辑器元素，如果未找到返回None
         """
         driver = self.browser_manager.driver
-        wait = WebDriverWait(driver, XHSConfig.DEFAULT_WAIT_TIME)
-        
-        try:
-            logger.debug(f"🔍 查找内容编辑器: {XHSSelectors.CONTENT_EDITOR}")
-            content_editor = wait.until(
-                EC.element_to_be_clickable((By.CSS_SELECTOR, XHSSelectors.CONTENT_EDITOR))
-            )
-            
-            if content_editor and content_editor.is_enabled():
-                logger.info("✅ 找到内容编辑器")
-                return content_editor
-            
-        except TimeoutException:
-            logger.error("⏰ 内容编辑器查找超时")
-        except Exception as e:
-            logger.error(f"⚠️ 内容编辑器查找错误: {e}")
-        
+        wait = WebDriverWait(driver, 5)  # 每个选择器等待5秒
+
+        # 尝试多个选择器
+        selectors = [
+            XHSSelectors.CONTENT_EDITOR,
+            XHSSelectors.CONTENT_EDITOR_ALT,
+            XHSSelectors.CONTENT_EDITOR_ALT2,
+            XHSSelectors.CONTENT_EDITOR_ALT3,
+            XHSSelectors.CONTENT_EDITOR_ALT4
+        ]
+
+        for selector in selectors:
+            try:
+                logger.debug(f"🔍 查找内容编辑器: {selector}")
+
+                # 尝试使用CSS选择器
+                if selector.startswith("//") or selector.startswith("("):
+                    # XPath选择器
+                    content_editor = wait.until(
+                        EC.presence_of_element_located((By.XPATH, selector))
+                    )
+                else:
+                    # CSS选择器
+                    content_editor = wait.until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, selector))
+                    )
+
+                if content_editor:
+                    logger.info(f"✅ 找到内容编辑器: {selector}")
+                    return content_editor
+
+            except TimeoutException:
+                logger.debug(f"⏰ 内容编辑器选择器超时: {selector}")
+                continue
+            except Exception as e:
+                logger.debug(f"⚠️ 内容编辑器选择器错误: {selector}, {e}")
+                continue
+
         logger.error("❌ 未找到可用的内容编辑器")
         return None
     
@@ -327,6 +348,46 @@ class XHSContentFiller(IContentFiller):
         except Exception as e:
             logger.error(f"❌ 内容填写过程出错: {e}")
             return False
+
+    async def _focus_editor_to_bottom(self, content_editor) -> None:
+        """
+        Move caret to the absolute end of the content editor.
+        Use JS range collapse as primary method and keyboard as fallback.
+        """
+        driver = self.browser_manager.driver
+
+        try:
+            # Primary: select node contents and collapse to end.
+            driver.execute_script(
+                """
+                const editor = arguments[0];
+                if (!editor) return false;
+                editor.focus();
+                const sel = window.getSelection && window.getSelection();
+                if (!sel) return false;
+                const range = document.createRange();
+                range.selectNodeContents(editor);
+                range.collapse(false);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                return true;
+                """,
+                content_editor,
+            )
+            await asyncio.sleep(0.15)
+        except Exception:
+            pass
+
+        try:
+            # Fallback: keyboard navigation to bottom.
+            content_editor.click()
+            await asyncio.sleep(0.1)
+            content_editor.send_keys(Keys.CONTROL + Keys.END)
+            await asyncio.sleep(0.1)
+            content_editor.send_keys(Keys.END)
+            await asyncio.sleep(0.1)
+        except Exception:
+            pass
     
     async def _perform_topics_automation(self, topics: List[str]) -> bool:
         """
@@ -361,10 +422,7 @@ class XHSContentFiller(IContentFiller):
             logger.info(f"✅ 找到内容编辑器，开始添加 {len(topics)} 个话题")
             
             # 2. 确保编辑器获得焦点并移动到末尾
-            content_editor.click()
-            await asyncio.sleep(0.3)
-            content_editor.send_keys(Keys.END)
-            await asyncio.sleep(0.2)
+            await self._focus_editor_to_bottom(content_editor)
             
             # 3. 添加换行确保话题在新行
             content_editor.send_keys(Keys.ENTER)
@@ -433,12 +491,12 @@ class XHSContentFiller(IContentFiller):
             from selenium.webdriver.common.action_chains import ActionChains
             
             logger.debug(f"🔧 使用改进的真实输入方式: {topic_text}")
+            # Ensure each topic starts from the current end of content.
+            await self._focus_editor_to_bottom(content_editor)
             
             # 方法1: 使用Actions类逐字符输入（最接近真实用户行为）
             try:
                 actions = ActionChains(driver)
-                actions.click(content_editor)
-                await asyncio.sleep(0.2)
                 
                 # 逐字符输入，每个字符间隔模拟真实打字
                 for char in topic_text:

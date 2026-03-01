@@ -56,6 +56,7 @@ class SmartAuthServer:
         self._last_check_time = None
         self._cached_status = None
         self._cache_duration = timedelta(minutes=5)  # 缓存5分钟
+        self._login_lock = asyncio.Lock()  # 防止并发重复拉起登录窗口
     
     @handle_exception
     async def check_auth_status(self, force_check: bool = False) -> AuthStatus:
@@ -192,13 +193,19 @@ class SmartAuthServer:
         )
     
     @handle_exception
-    async def smart_login(self, interactive: bool = True, mcp_mode: bool = False) -> Dict[str, Any]:
+    async def smart_login(
+        self,
+        interactive: bool = True,
+        mcp_mode: bool = False,
+        force_relogin: bool = False,
+    ) -> Dict[str, Any]:
         """
         智能登录功能
         
         Args:
             interactive: 是否使用交互式登录（命令行模式）
             mcp_mode: 是否为MCP模式（自动化登录）
+            force_relogin: 是否强制重新登录（忽略当前有效状态）
             
         Returns:
             登录结果字典
@@ -207,44 +214,67 @@ class SmartAuthServer:
         logger.info(f"🔐 开始{mode_desc}登录流程...")
         
         try:
-            # 先检查当前状态
-            auth_status = await self.check_auth_status(force_check=True)
-            
-            # MCP模式下不询问，直接登录
-            if mcp_mode:
-                logger.info("🤖 MCP模式：自动执行登录流程")
-                try:
-                    logger.info("🔄 开始调用save_cookies_auto...")
-                    login_success = self.cookie_manager.save_cookies_auto(timeout_seconds=120)  # 减少到2分钟避免MCP超时
-                    logger.info(f"🔄 save_cookies_auto调用完成，结果: {login_success}")
-                except Exception as e:
-                    logger.error(f"❌ save_cookies_auto调用出错: {e}")
-                    logger.error(f"❌ 错误类型: {type(e).__name__}")
-                    import traceback
-                    logger.error(f"❌ 错误详情: {traceback.format_exc()}")
-                    login_success = False
-            else:
-                # 命令行模式：如果已经有效，询问是否需要重新登录
-                if auth_status.status == LoginStatus.VALID and interactive:
-                    logger.info("✅ 当前登录状态有效")
-                    logger.info("💡 如果遇到访问问题，可以选择重新登录")
-                    
-                    choice = input("是否需要重新登录？ (y/N): ").strip().lower()
-                    if choice not in ['y', 'yes', '是']:
+            async with self._login_lock:
+                # 先检查当前状态
+                auth_status = await self.check_auth_status(force_check=True)
+
+                # 已有有效登录状态时，默认跳过重复登录，避免多次弹窗
+                if auth_status.status == LoginStatus.VALID and not force_relogin:
+                    if mcp_mode:
+                        logger.info("✅ 当前登录状态有效，MCP模式跳过重新登录")
                         return {
                             "success": True,
                             "action": "skipped",
-                            "message": "用户选择跳过重新登录",
-                            "status": auth_status.status.value
+                            "message": "✅ 当前登录状态有效，已跳过重新登录",
+                            "status": auth_status.status.value,
+                            "details": auth_status.details,
                         }
-                
-                # 执行交互式登录流程
-                if interactive:
-                    logger.info("🌐 启动交互式登录...")
-                    login_success = self.cookie_manager.save_cookies_interactive()
+
+                    if interactive:
+                        logger.info("✅ 当前登录状态有效")
+                        logger.info("💡 如果遇到访问问题，可以选择重新登录")
+                        choice = input("是否需要重新登录？ (y/N): ").strip().lower()
+                        if choice not in ['y', 'yes', '是']:
+                            return {
+                                "success": True,
+                                "action": "skipped",
+                                "message": "用户选择跳过重新登录",
+                                "status": auth_status.status.value,
+                            }
+                    else:
+                        return {
+                            "success": True,
+                            "action": "skipped",
+                            "message": "当前登录状态有效，跳过重新登录",
+                            "status": auth_status.status.value,
+                        }
+
+                if force_relogin:
+                    logger.info("🔁 已启用强制重登，将忽略当前登录状态")
+
+                # MCP模式下自动登录（在线程中执行，避免阻塞事件循环）
+                if mcp_mode:
+                    logger.info("🤖 MCP模式：自动执行登录流程")
+                    try:
+                        logger.info("🔄 开始调用save_cookies_auto...")
+                        login_success = await asyncio.to_thread(
+                            self.cookie_manager.save_cookies_auto, 120
+                        )  # 减少到2分钟避免MCP超时
+                        logger.info(f"🔄 save_cookies_auto调用完成，结果: {login_success}")
+                    except Exception as e:
+                        logger.error(f"❌ save_cookies_auto调用出错: {e}")
+                        logger.error(f"❌ 错误类型: {type(e).__name__}")
+                        import traceback
+                        logger.error(f"❌ 错误详情: {traceback.format_exc()}")
+                        login_success = False
                 else:
-                    logger.warning("⚠️ 非交互模式暂不支持，切换到交互模式")
-                    login_success = self.cookie_manager.save_cookies_interactive()
+                    # 执行交互式登录流程
+                    if interactive:
+                        logger.info("🌐 启动交互式登录...")
+                        login_success = self.cookie_manager.save_cookies_interactive()
+                    else:
+                        logger.warning("⚠️ 非交互模式暂不支持，切换到交互模式")
+                        login_success = self.cookie_manager.save_cookies_interactive()
             
             if login_success:
                 # 清除缓存，强制重新检查
@@ -426,7 +456,7 @@ async def mcp_check_login_status() -> Dict[str, Any]:
 async def mcp_smart_login() -> Dict[str, Any]:
     """MCP函数：智能登录（MCP专用自动化模式）"""
     auth_server = create_smart_auth_server()
-    result = await auth_server.smart_login(interactive=False, mcp_mode=True)
+    result = await auth_server.smart_login(interactive=False, mcp_mode=True, force_relogin=False)
     
     return {
         "function": "mcp_smart_login",

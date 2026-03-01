@@ -32,6 +32,10 @@ class XHSSelectors:
     TITLE_INPUT = ".d-text"
     TITLE_INPUT_ALT = "[placeholder*='标题']"
     CONTENT_EDITOR = ".ql-editor"
+    CONTENT_EDITOR_ALT = "[contenteditable='true']"
+    CONTENT_EDITOR_ALT2 = "div[role='textbox']"
+    CONTENT_EDITOR_ALT3 = ".editor-content"
+    CONTENT_EDITOR_ALT4 = ".public-DraftEditor-content"
     
     # 发布按钮
     PUBLISH_BUTTON = ".publishBtn"

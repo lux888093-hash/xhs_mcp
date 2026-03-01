@@ -85,6 +85,12 @@ xhs_cookies.json
 # 数据
 data/creator_db/
 
+# Chrome配置文件
+.chrome-profile/
+
+# Claude配置
+.claude/
+
 # 其他
 .cursorrules
 .cursorignore

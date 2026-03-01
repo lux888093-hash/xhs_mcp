@@ -1,0 +1,1021 @@
+﻿"""
+灏忕孩涔﹀鎴风妯″潡
+
+璐熻矗涓庡皬绾功骞冲彴鐨勪氦浜掞紝鍖呮嫭绗旇鍙戝竷銆佹悳绱€佺敤鎴蜂俊鎭幏鍙栫瓑鍔熻兘
+"""
+
+import asyncio
+import time
+from datetime import datetime
+from typing import List, Dict, Any, Optional
+import requests
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
+
+from ..core.config import XHSConfig
+from ..core.browser import ChromeDriverManager
+from ..core.exceptions import PublishError, NetworkError, handle_exception
+from ..auth.cookie_manager import CookieManager
+from ..utils.text_utils import clean_text_for_browser, truncate_text
+from ..utils.logger import get_logger
+from .models import XHSNote, XHSSearchResult, XHSUser, XHSPublishResult
+from .components.content_filler import XHSContentFiller
+
+logger = get_logger(__name__)
+
+
+class XHSClient:
+    """灏忕孩涔﹀鎴风绫?""
+    
+    def __init__(self, config: XHSConfig):
+        """
+        鍒濆鍖栧皬绾功瀹㈡埛绔?
+        
+        Args:
+            config: 閰嶇疆绠＄悊鍣ㄥ疄渚?
+        """
+        self.config = config
+        self.browser_manager = ChromeDriverManager(config)
+        self.cookie_manager = CookieManager(config)
+        self.session = requests.Session()
+        self.content_filler = None  # 寤惰繜鍒濆鍖栵紝闇€瑕乥rowser_manager杩愯鏃舵墠鑳藉垱寤?
+        self._setup_session()
+    
+    def _setup_session(self) -> None:
+        """璁剧疆requests浼氳瘽"""
+        try:
+            cookies = self.cookie_manager.load_cookies()
+            if cookies:
+                for cookie in cookies:
+                    self.session.cookies.set(
+                        name=cookie['name'],
+                        value=cookie['value'],
+                        domain=cookie['domain']
+                    )
+                logger.debug(f"宸茶缃?{len(cookies)} 涓猚ookies鍒颁細璇?)
+        except Exception as e:
+            logger.warning(f"璁剧疆浼氳瘽cookies澶辫触: {e}")
+    
+    @handle_exception
+    async def publish_note(self, note: XHSNote) -> XHSPublishResult:
+        """
+        鍙戝竷灏忕孩涔︾瑪璁?
+        
+        Args:
+            note: 绗旇瀵硅薄
+            
+        Returns:
+            鍙戝竷缁撴灉
+            
+        Raises:
+            PublishError: 褰撳彂甯冭繃绋嬪嚭閿欐椂
+        """
+        logger.info(f"馃摑 寮€濮嬪彂甯冨皬绾功绗旇: {note.title}")
+        
+        try:
+            # 鍒涘缓娴忚鍣ㄩ┍鍔?
+            driver = self.browser_manager.create_driver()
+            
+            # 瀵艰埅鍒板垱浣滆€呬腑蹇?
+            self.browser_manager.navigate_to_creator_center()
+            
+            # 鍔犺浇cookies
+            cookies = self.cookie_manager.load_cookies()
+            cookie_result = self.browser_manager.load_cookies(cookies)
+            
+            logger.info(f"馃崻 Cookies鍔犺浇缁撴灉: {cookie_result}")
+            
+            # 璁块棶鍙戝竷椤甸潰
+            return await self._publish_note_process(note)
+            
+        except Exception as e:
+            if isinstance(e, PublishError):
+                raise
+            else:
+                raise PublishError(f"鍙戝竷绗旇杩囩▼鍑洪敊: {str(e)}", publish_step="鍒濆鍖?) from e
+        finally:
+            # 纭繚娴忚鍣ㄨ鍏抽棴
+            self.browser_manager.close_driver()
+    
+    async def _publish_note_process(self, note: XHSNote) -> XHSPublishResult:
+        """鎵ц鍙戝竷绗旇鐨勫叿浣撴祦绋?""
+        driver = self.browser_manager.driver
+        
+        try:
+            logger.info("馃寪 鐩存帴璁块棶灏忕孩涔﹀彂甯冮〉闈?..")
+            driver.get("https://creator.xiaohongshu.com/publish/publish?from=menu")
+            await asyncio.sleep(5)  # 绛夊緟椤甸潰鍩烘湰鍔犺浇
+            
+            if "publish" not in driver.current_url:
+                raise PublishError("鏃犳硶璁块棶鍙戝竷椤甸潰锛屽彲鑳介渶瑕侀噸鏂扮櫥褰?, publish_step="椤甸潰璁块棶")
+            
+            logger.info("鈴?绛夊緟椤甸潰鍏冪礌瀹屽叏娓叉煋...")
+            await asyncio.sleep(3)  # 绛夊緟椤甸潰鍏冪礌瀹屽叏娓叉煋
+            
+            # 鏍规嵁鍐呭绫诲瀷鍒囨崲鍙戝竷妯″紡
+            await self._switch_publish_mode(note)
+            
+            # 澶勭悊鏂囦欢涓婁紶锛堝浘鐗?瑙嗛锛?
+            await self._handle_file_upload(note)
+            
+            # 濉啓绗旇鍐呭
+            await self._fill_note_content(note)
+            
+            # 鍙戝竷绗旇
+            return await self._submit_note(note)
+            
+        except Exception as e:
+            self.browser_manager.take_screenshot("publish_error_screenshot.png")
+            if isinstance(e, PublishError):
+                raise
+            else:
+                raise PublishError(f"鍙戝竷娴佺▼鎵ц澶辫触: {str(e)}", publish_step="娴佺▼鎵ц") from e
+
+    async def _switch_publish_mode(self, note: XHSNote) -> None:
+        """鏍规嵁绗旇鍐呭绫诲瀷鍒囨崲鍙戝竷妯″紡锛堝浘鏂?瑙嗛锛?""
+        try:
+            driver = self.browser_manager.driver
+            
+            # 鍒ゆ柇鍐呭绫诲瀷
+            has_images = note.images and len(note.images) > 0
+            has_videos = note.videos and len(note.videos) > 0
+            
+            if has_images:
+                logger.info("馃攧 鍒囨崲鍒板浘鏂囧彂甯冩ā寮?..")
+                # 鏌ユ壘"涓婁紶鍥炬枃"閫夐」鍗?
+                try:
+                    # 鏌ユ壘鎵€鏈塩reator-tab鍏冪礌
+                    tabs = driver.find_elements(By.CSS_SELECTOR, ".creator-tab")
+                    image_tab = None
+                    
+                    for tab in tabs:
+                        if tab.is_displayed() and "涓婁紶鍥炬枃" in tab.text:
+                            # 纭繚鍏冪礌鍦ㄥ彲瑙佸尯鍩熷唴锛堜笉鏄礋鍧愭爣锛?
+                            rect = tab.rect
+                            if rect['x'] > 0 and rect['y'] > 0:
+                                image_tab = tab
+                                break
+                    
+                    if image_tab:
+                        image_tab.click()
+                        logger.info("鉁?宸插垏鎹㈠埌鍥炬枃鍙戝竷妯″紡")
+                        await asyncio.sleep(2)  # 绛夊緟鐣岄潰鍒囨崲瀹屾垚
+                    else:
+                        logger.warning("鈿狅笍 鏈壘鍒板浘鏂囧彂甯冮€夐」鍗★紝鍙兘宸茬粡鍦ㄥ浘鏂囨ā寮?)
+                        
+                except Exception as e:
+                    logger.warning(f"鈿狅笍 鍒囨崲鍥炬枃妯″紡鏃跺嚭閿? {e}锛岀户缁墽琛?..")
+                    
+            elif has_videos:
+                logger.info("馃攧 鍒囨崲鍒拌棰戝彂甯冩ā寮?..")
+                # 椤甸潰榛樿灏辨槸瑙嗛妯″紡锛屾鏌ユ槸鍚﹂渶瑕佸垏鎹?
+                try:
+                    tabs = driver.find_elements(By.CSS_SELECTOR, ".creator-tab")
+                    video_tab = None
+                    
+                    for tab in tabs:
+                        if tab.is_displayed() and "涓婁紶瑙嗛" in tab.text:
+                            rect = tab.rect
+                            if rect['x'] > 0 and rect['y'] > 0:
+                                video_tab = tab
+                                break
+                    
+                    if video_tab and "active" not in video_tab.get_attribute("class"):
+                        video_tab.click()
+                        logger.info("鉁?宸插垏鎹㈠埌瑙嗛鍙戝竷妯″紡")
+                        await asyncio.sleep(2)
+                    else:
+                        logger.info("鉁?宸插湪瑙嗛鍙戝竷妯″紡")
+                        
+                except Exception as e:
+                    logger.warning(f"鈿狅笍 鍒囨崲瑙嗛妯″紡鏃跺嚭閿? {e}锛岀户缁墽琛?..")
+                    
+        except Exception as e:
+            logger.warning(f"鈿狅笍 妯″紡鍒囨崲杩囩▼鍑洪敊: {e}锛岀户缁墽琛?..")
+
+    async def _handle_file_upload(self, note: XHSNote) -> None:
+        """缁熶竴澶勭悊鏂囦欢涓婁紶锛堝浘鐗?瑙嗛锛?""
+        try:
+            driver = self.browser_manager.driver
+            wait = WebDriverWait(driver, 30)
+            
+            # 鍚堝苟鍥剧墖鍜岃棰戞枃浠?
+            files_to_upload = []
+            has_video = False
+            
+            if note.images:
+                files_to_upload.extend(note.images)
+                logger.info(f"馃摳 鍑嗗涓婁紶 {len(note.images)} 寮犲浘鐗?..")
+            if note.videos:
+                files_to_upload.extend(note.videos)
+                has_video = True
+                logger.info(f"馃幀 鍑嗗涓婁紶 {len(note.videos)} 涓棰?..")
+            
+            if files_to_upload:
+                # 灏濊瘯澶氫釜鍙兘鐨勯€夋嫨鍣ㄦ煡鎵句笂浼犲厓绱?
+                upload_input = None
+                upload_selectors = [
+                    ".upload-input",
+                    "input[type='file']",
+                    "[class*='upload'][type='file']",
+                    ".file-input",
+                    ".uploader-input",
+                    "[accept*='image']",
+                    "[accept*='video']"
+                ]
+                
+                logger.info("馃攳 鏌ユ壘涓婁紶鍏冪礌...")
+                for selector in upload_selectors:
+                    try:
+                        elements = driver.find_elements(By.CSS_SELECTOR, selector)
+                        for element in elements:
+                            if element.is_displayed():
+                                upload_input = element
+                                logger.info(f"鉁?鎵惧埌鍙鐨勪笂浼犲厓绱? {selector}")
+                                break
+                        if upload_input:
+                            break
+                    except Exception:
+                        continue
+                
+                # 濡傛灉杩樻槸娌℃壘鍒帮紝鐢▁path鏂瑰紡
+                if not upload_input:
+                    try:
+                        upload_input = driver.find_element(By.XPATH, "//input[@type='file']")
+                        logger.info("鉁?閫氳繃XPath鎵惧埌涓婁紶鍏冪礌")
+                    except Exception:
+                        logger.error("鉂?鏃犳硶鎵惧埌浠讳綍鏂囦欢涓婁紶鍏冪礌")
+                        # 缁х画鎵ц锛屽彲鑳介〉闈㈢粨鏋勫凡鏀瑰彉
+                        return
+                
+                # 鍙戦€佹枃浠惰矾寰?
+                upload_input.send_keys('\n'.join(files_to_upload))
+                logger.info("鉁?鏂囦欢涓婁紶鎸囦护宸插彂閫?)
+                
+                # 缁欐椂闂磋涓婁紶寮€濮?
+                await asyncio.sleep(3)
+                
+                # 濡傛灉鏈夎棰戯紝绛夊緟涓婁紶瀹屾垚
+                if has_video:
+                    await self._wait_for_video_upload_complete()
+                else:
+                    # 鍥剧墖涓婁紶缁欏皯閲忔椂闂?
+                    await asyncio.sleep(2)
+                    
+        except Exception as e:
+            logger.warning(f"鈿狅笍 澶勭悊鏂囦欢涓婁紶鏃跺嚭閿? {e}")
+            # 涓嶆姏鍑哄紓甯革紝缁х画鍚庣画娴佺▼
+            
+    async def _wait_for_video_upload_complete(self) -> None:
+        """绛夊緟瑙嗛涓婁紶瀹屾垚"""
+        try:
+            driver = self.browser_manager.driver
+            
+            logger.info("鈴?绛夊緟瑙嗛涓婁紶瀹屾垚...")
+            
+            # 绛夊緟涓婁紶鎴愬姛鏍囪瘑鍑虹幇 - 浣跨敤杞鏂瑰紡
+            success_selectors = [
+                "//div[contains(text(), '涓婁紶鎴愬姛')]",
+                "//span[contains(text(), '涓婁紶鎴愬姛')]", 
+                "//*[contains(text(), '涓婁紶鎴愬姛')]",
+                "//div[contains(@class, 'success')]"
+            ]
+            
+            max_wait_time = 120  # 鏈€澶х瓑寰?鍒嗛挓锛岄伩鍏峂CP瓒呮椂
+            check_interval = 2   # 姣?绉掓鏌ヤ竴娆?
+            elapsed_time = 0
+            success_found = False
+            
+            while elapsed_time < max_wait_time and not success_found:
+                # 妫€鏌ユ墍鏈夊彲鑳界殑鎴愬姛鏍囪瘑
+                for selector in success_selectors:
+                    try:
+                        elements = driver.find_elements(By.XPATH, selector)
+                        for element in elements:
+                            if element.is_displayed() and "涓婁紶鎴愬姛" in element.text:
+                                logger.info("鉁?瑙嗛涓婁紶瀹屾垚锛?)
+                                success_found = True
+                                break
+                        if success_found:
+                            break
+                    except Exception:
+                        continue
+                
+                if not success_found:
+                    logger.debug(f"鈴?缁х画绛夊緟涓婁紶瀹屾垚... ({elapsed_time}s/{max_wait_time}s)")
+                    await asyncio.sleep(check_interval)
+                    elapsed_time += check_interval
+            
+            if not success_found:
+                logger.warning(f"鈿狅笍 绛夊緟{max_wait_time}绉掑悗鏈娴嬪埌涓婁紶鎴愬姛鏍囪瘑锛岀户缁祦绋?)
+            
+            # 灏濊瘯鑾峰彇瑙嗛淇℃伅
+            try:
+                video_info_elements = driver.find_elements(
+                    By.XPATH, "//div[contains(text(), '瑙嗛澶у皬') or contains(text(), '瑙嗛鏃堕暱')]"
+                )
+                for info in video_info_elements:
+                    if info.is_displayed():
+                        logger.info(f"馃摴 {info.text}")
+            except:
+                pass  # 瑙嗛淇℃伅鑾峰彇澶辫触涓嶅奖鍝嶄富娴佺▼
+                
+        except Exception as e:
+            logger.warning(f"鈿狅笍 绛夊緟瑙嗛涓婁紶瀹屾垚鏃跺嚭閿? {e}")
+            # 鍗充娇绛夊緟澶辫触锛屼篃缁х画鍚庣画娴佺▼
+    
+    async def _fill_note_content(self, note: XHSNote) -> None:
+        """Fill title/content/topics before submitting."""
+        driver = self.browser_manager.driver
+        wait = WebDriverWait(driver, 15)
+
+        if not self.content_filler:
+            self.content_filler = XHSContentFiller(self.browser_manager)
+
+        await asyncio.sleep(2)
+
+        try:
+            logger.info("✍️ Filling title...")
+            title = clean_text_for_browser(truncate_text(note.title, 20))
+            title_selectors = [
+                ".d-text",
+                "[placeholder*='标题']",
+                "[placeholder*='title']",
+                "input[type='text']",
+                ".title-input",
+                ".input",
+            ]
+
+            title_input = None
+            for selector in title_selectors:
+                try:
+                    title_input = wait.until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, selector))
+                    )
+                    if title_input.is_displayed():
+                        logger.info(f"✅ Found title input: {selector}")
+                        break
+                except Exception:
+                    continue
+
+            if not title_input:
+                raise PublishError("无法找到标题输入框", publish_step="查找标题输入框")
+
+            title_input.clear()
+            title_input.send_keys(title)
+            logger.info(f"✅ Title filled: {title}")
+        except Exception as e:
+            raise PublishError(f"填写标题失败: {str(e)}", publish_step="填写标题") from e
+
+        try:
+            logger.info("📝 Filling content...")
+            content_input, locator = self._find_content_input()
+            if not content_input:
+                raise PublishError("无法找到内容输入框", publish_step="查找内容输入框")
+
+            logger.info(f"✅ Found content input: {locator}")
+            success = await self._fill_content_with_fallback(content_input, note.content)
+            if not success:
+                raise PublishError("内容填写验证失败", publish_step="填写内容")
+
+            logger.info("✅ Content filled")
+        except Exception as e:
+            raise PublishError(f"填写内容失败: {str(e)}", publish_step="填写内容") from e
+
+        if note.topics and len(note.topics) > 0:
+            try:
+                logger.info(f"🏷️ Filling topics: {note.topics}")
+                success = await self.content_filler.fill_topics(note.topics)
+                if success:
+                    logger.info("✅ Topics filled")
+                else:
+                    logger.warning("⚠️ Topic fill failed, continue")
+            except Exception as e:
+                logger.warning(f"⚠️ Topic fill error: {e}, continue")
+        else:
+            logger.info("📝 No topics provided, skip")
+
+        driver.switch_to.default_content()
+        await asyncio.sleep(2)
+
+    def _find_content_input(self):
+        """Find content editor in default document or iframes."""
+        driver = self.browser_manager.driver
+        selectors = [
+            ".ql-editor",
+            "[contenteditable='true']",
+            "div[contenteditable='plaintext-only']",
+            "div[role='textbox']",
+            "textarea",
+            ".editor-content",
+            ".public-DraftEditor-content",
+            "[class*='editor'][contenteditable='true']",
+            "[class*='content'][contenteditable='true']",
+            "[placeholder*='正文']",
+            "[placeholder*='内容']",
+            "[aria-label*='正文']",
+            "[aria-label*='内容']",
+        ]
+
+        def search_current():
+            for selector in selectors:
+                try:
+                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
+                except Exception:
+                    continue
+                for element in elements:
+                    if self._is_usable_editor(element):
+                        return element, selector
+            return None, ""
+
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+        element, selector = search_current()
+        if element:
+            return element, selector
+
+        try:
+            iframes = driver.find_elements(By.TAG_NAME, "iframe")
+        except Exception:
+            iframes = []
+
+        for idx, iframe in enumerate(iframes):
+            try:
+                driver.switch_to.default_content()
+                driver.switch_to.frame(iframe)
+                element, selector = search_current()
+                if element:
+                    return element, f"iframe[{idx}]::{selector}"
+
+                subframes = driver.find_elements(By.TAG_NAME, "iframe")
+                for sub_idx, subframe in enumerate(subframes):
+                    try:
+                        driver.switch_to.frame(subframe)
+                        element, selector = search_current()
+                        if element:
+                            return element, f"iframe[{idx}]/iframe[{sub_idx}]::{selector}"
+                        driver.switch_to.parent_frame()
+                    except Exception:
+                        try:
+                            driver.switch_to.parent_frame()
+                        except Exception:
+                            pass
+                        continue
+            except Exception:
+                continue
+
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+        return None, ""
+
+    def _is_usable_editor(self, element) -> bool:
+        """Check whether an element can be used as content editor."""
+        try:
+            if not element.is_displayed():
+                return False
+
+            tag_name = (element.tag_name or "").lower()
+            if tag_name in {"textarea", "input"}:
+                input_type = (element.get_attribute("type") or "").lower()
+                return input_type not in {"hidden", "file"} and element.is_enabled()
+
+            contenteditable = (element.get_attribute("contenteditable") or "").lower()
+            role = (element.get_attribute("role") or "").lower()
+            return contenteditable in {"true", "plaintext-only"} or role == "textbox"
+        except StaleElementReferenceException:
+            return False
+        except Exception:
+            return False
+
+    def _read_editor_text(self, element) -> str:
+        """Read text/value from rich text or textarea editors."""
+        for getter in (
+            lambda: element.get_attribute("value"),
+            lambda: element.text,
+            lambda: element.get_attribute("textContent"),
+            lambda: element.get_attribute("innerText"),
+        ):
+            try:
+                value = getter()
+                if value:
+                    return value
+            except Exception:
+                continue
+        return ""
+
+    async def _fill_content_with_fallback(self, content_input, content: str) -> bool:
+        """Use keyboard typing first, then JS fallback."""
+        cleaned_content = clean_text_for_browser(content)
+        lines = cleaned_content.split("\n")
+
+        try:
+            content_input.click()
+            await asyncio.sleep(0.2)
+            content_input.send_keys(Keys.CONTROL + "a")
+            await asyncio.sleep(0.1)
+            content_input.send_keys(Keys.DELETE)
+            await asyncio.sleep(0.2)
+
+            for idx, line in enumerate(lines):
+                content_input.send_keys(line)
+                if idx < len(lines) - 1:
+                    content_input.send_keys(Keys.ENTER)
+                await asyncio.sleep(0.05)
+
+            await asyncio.sleep(0.3)
+            current_text = self._read_editor_text(content_input)
+            if current_text and (
+                cleaned_content[:20] in current_text
+                or len(current_text) >= max(20, int(len(cleaned_content) * 0.5))
+            ):
+                return True
+        except Exception as e:
+            logger.warning(f"Keyboard fill failed, trying JS fallback: {e}")
+
+        try:
+            script = """
+            const el = arguments[0];
+            const text = arguments[1] || '';
+            const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            el.focus();
+            const tag = (el.tagName || '').toLowerCase();
+            if (tag === 'textarea' || tag === 'input') {
+              el.value = text;
+            } else if (el.isContentEditable || (el.getAttribute('contenteditable') || '').toLowerCase() !== 'false') {
+              const html = text.split('\\n').map(line => line ? esc(line) : '<br>').join('<br>');
+              el.innerHTML = html || '<br>';
+            } else {
+              el.textContent = text;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+            """
+            self.browser_manager.driver.execute_script(script, content_input, cleaned_content)
+            await asyncio.sleep(0.3)
+            current_text = self._read_editor_text(content_input)
+            return bool(current_text and (cleaned_content[:20] in current_text or len(current_text) > 0))
+        except Exception as e:
+            logger.error(f"JS fallback fill failed: {e}")
+            return False
+
+    async def _submit_note(self, note: XHSNote) -> XHSPublishResult:
+        """鎻愪氦鍙戝竷绗旇"""
+        driver = self.browser_manager.driver
+        
+        try:
+            logger.info("馃殌 鐐瑰嚮鍙戝竷鎸夐挳...")
+            
+            # 灏濊瘯澶氫釜鍙戝竷鎸夐挳閫夋嫨鍣?
+            publish_selectors = [
+                ".publishBtn",
+                "[class*='publish']",
+                "button[type='submit']",
+                "//button[contains(text(), '鍙戝竷')]",
+                "//button[contains(text(), '鎻愪氦')]"
+            ]
+            
+            submit_btn = None
+            for selector in publish_selectors:
+                try:
+                    if selector.startswith("//"):
+                        submit_btn = driver.find_element(By.XPATH, selector)
+                    else:
+                        submit_btn = driver.find_element(By.CSS_SELECTOR, selector)
+                    
+                    if submit_btn.is_displayed() and submit_btn.is_enabled():
+                        logger.info(f"鉁?鎵惧埌鍙戝竷鎸夐挳: {selector}")
+                        break
+                except:
+                    continue
+            
+            if not submit_btn:
+                raise PublishError("鏃犳硶鎵惧埌鍙戝竷鎸夐挳", publish_step="鏌ユ壘鍙戝竷鎸夐挳")
+            
+            submit_btn.click()
+            logger.info("鉁?鍙戝竷鎸夐挳宸茬偣鍑?)
+            await asyncio.sleep(3)
+            
+            current_url = driver.current_url
+            logger.info(f"馃搷 鍙戝竷鍚庨〉闈RL: {current_url}")
+            
+            return XHSPublishResult(
+                success=True,
+                message=f"绗旇鍙戝竷鎴愬姛锛佹爣棰? {note.title}",
+                note_title=note.title,
+                final_url=current_url
+            )
+            
+        except Exception as e:
+            raise PublishError(f"鐐瑰嚮鍙戝竷鎸夐挳澶辫触: {str(e)}", publish_step="鎻愪氦鍙戝竷") from e
+
+    @handle_exception
+    async def upload_files_only(self, note: XHSNote) -> dict:
+        """
+        浠呬笂浼犳枃浠讹紝涓嶅～鍐欏唴瀹瑰拰鍙戝竷
+        鐢ㄤ簬鍒嗛樁娈垫搷浣滐紝閬垮厤MCP瓒呮椂
+        
+        Args:
+            note: 绗旇瀵硅薄
+            
+        Returns:
+            涓婁紶缁撴灉瀛楀吀
+        """
+        logger.info(f"馃摛 寮€濮嬩粎涓婁紶鏂囦欢闃舵: {note.title}")
+        
+        try:
+            # 鍒濆鍖栨祻瑙堝櫒
+            await self._init_browser()
+            
+            # 璁块棶鍙戝竷椤甸潰
+            await self._navigate_to_publish_page()
+            
+            # 涓婁紶鏂囦欢
+            await self._handle_file_upload(note)
+            
+            # 淇濇寔娴忚鍣ㄦ墦寮€锛屼繚瀛樼姸鎬佷緵鍚庣画浣跨敤
+            # 涓嶅叧闂祻瑙堝櫒锛岃涓嬩竴涓樁娈电户缁娇鐢?
+            
+            return {
+                "success": True,
+                "message": f"鏂囦欢涓婁紶瀹屾垚锛佹爣棰? {note.title}锛岃璋冪敤鍙戝竷宸ュ叿瀹屾垚鍚庣画姝ラ銆?,
+                "note_title": note.title
+            }
+            
+        except Exception as e:
+            logger.error(f"鉂?涓婁紶鏂囦欢闃舵澶辫触: {e}")
+            # 鍑洪敊鏃跺叧闂祻瑙堝櫒
+            if hasattr(self, 'browser_manager') and self.browser_manager:
+                await self.browser_manager.close()
+            
+            return {
+                "success": False,
+                "message": f"涓婁紶鏂囦欢澶辫触: {str(e)}",
+                "note_title": note.title
+            }
+    
+    @handle_exception
+    async def fill_and_publish_existing(self) -> XHSPublishResult:
+        """
+        濉啓鍐呭骞跺彂甯冨凡涓婁紶鐨勭瑪璁?
+        闇€瑕佸厛璋冪敤upload_files_only
+        
+        Returns:
+            鍙戝竷缁撴灉
+        """
+        logger.info("馃摑 寮€濮嬪～鍐欏唴瀹瑰苟鍙戝竷闃舵")
+        
+        try:
+            # 妫€鏌ユ祻瑙堝櫒鏄惁杩樻椿鐫€
+            if not hasattr(self, 'browser_manager') or not self.browser_manager or not self.browser_manager.driver:
+                raise PublishError("娴忚鍣ㄤ細璇濆凡澶辨晥锛岃閲嶆柊涓婁紶鏂囦欢", publish_step="妫€鏌ユ祻瑙堝櫒鐘舵€?)
+            
+            # 浠庡綋鍓嶉〉闈㈣幏鍙栦箣鍓嶄繚瀛樼殑绗旇淇℃伅锛堢畝鍖栧鐞嗭級
+            # 瀹為檯椤圭洰涓彲浠ラ€氳繃浼氳瘽瀛樺偍绛夋柟寮忎紶閫?
+            dummy_note = XHSNote(
+                title="",  # 灏嗗湪椤甸潰涓～鍐?
+                content="", # 灏嗗湪椤甸潰涓～鍐?
+                images=[],
+                videos=[]
+            )
+            
+            # 濉啓鍐呭
+            await self._fill_note_content_existing()
+            
+            # 鎻愪氦鍙戝竷
+            result = await self._submit_note_existing()
+            
+            # 鍏抽棴娴忚鍣?
+            await self.browser_manager.close()
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"鉂?濉啓鍙戝竷闃舵澶辫触: {e}")
+            # 鍑洪敊鏃跺叧闂祻瑙堝櫒
+            if hasattr(self, 'browser_manager') and self.browser_manager:
+                await self.browser_manager.close()
+            
+            return XHSPublishResult(
+                success=False,
+                message=f"濉啓鍙戝竷澶辫触: {str(e)}",
+                note_title="",
+                final_url=""
+            )
+    
+    async def _fill_note_content_existing(self) -> None:
+        """Validate existing page state for staged publishing flow."""
+        driver = self.browser_manager.driver
+        wait = WebDriverWait(driver, 15)
+
+        await asyncio.sleep(2)
+
+        try:
+            title_selectors = [
+                ".d-text",
+                "[placeholder*='标题']",
+                "[placeholder*='title']",
+                "input[type='text']",
+                ".title-input",
+                ".input",
+            ]
+
+            title_input = None
+            for selector in title_selectors:
+                try:
+                    title_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
+                    if title_input.is_displayed():
+                        logger.info(f"✅ Title input available: {selector}")
+                        break
+                except Exception:
+                    continue
+
+            if not title_input:
+                raise PublishError("无法找到标题输入框", publish_step="检查标题输入框")
+
+            content_input, locator = self._find_content_input()
+            if not content_input:
+                raise PublishError("无法找到内容输入框", publish_step="检查内容输入框")
+
+            logger.info(f"✅ Content input available: {locator}")
+            logger.info("✅ Page state looks valid for manual fill and submit")
+            driver.switch_to.default_content()
+
+        except Exception as e:
+            raise PublishError(f"页面状态检查失败: {str(e)}", publish_step="检查页面状态") from e
+
+    async def _submit_note_existing(self) -> XHSPublishResult:
+        """鎻愪氦鍙戝竷宸插噯澶囧ソ鐨勭瑪璁?""
+        driver = self.browser_manager.driver
+        
+        try:
+            logger.info("馃殌 妫€鏌ュ彂甯冩寜閽姸鎬?..")
+            
+            # 灏濊瘯澶氫釜鍙戝竷鎸夐挳閫夋嫨鍣?
+            publish_selectors = [
+                ".publishBtn",
+                "[class*='publish']",
+                "button[type='submit']",
+                "//button[contains(text(), '鍙戝竷')]",
+                "//button[contains(text(), '鎻愪氦')]"
+            ]
+            
+            submit_btn = None
+            for selector in publish_selectors:
+                try:
+                    if selector.startswith("//"):
+                        submit_btn = driver.find_element(By.XPATH, selector)
+                    else:
+                        submit_btn = driver.find_element(By.CSS_SELECTOR, selector)
+                    
+                    if submit_btn.is_displayed() and submit_btn.is_enabled():
+                        logger.info(f"鉁?纭鍙戝竷鎸夐挳鍙敤: {selector}")
+                        break
+                except:
+                    continue
+            
+            if not submit_btn:
+                raise PublishError("鏃犳硶鎵惧埌鍙敤鐨勫彂甯冩寜閽?, publish_step="妫€鏌ュ彂甯冩寜閽?)
+            
+            # 鐐瑰嚮鍙戝竷
+            submit_btn.click()
+            logger.info("鉁?鍙戝竷鎸夐挳宸茬偣鍑?)
+            await asyncio.sleep(3)
+            
+            current_url = driver.current_url
+            logger.info(f"馃搷 鍙戝竷鍚庨〉闈RL: {current_url}")
+            
+            return XHSPublishResult(
+                success=True,
+                message="绗旇鍙戝竷鎴愬姛锛?,
+                note_title="宸插彂甯?,
+                final_url=current_url
+            )
+            
+        except Exception as e:
+            raise PublishError(f"鎻愪氦鍙戝竷澶辫触: {str(e)}", publish_step="鎻愪氦鍙戝竷") from e
+
+
+    # ==================== 鏁版嵁閲囬泦鍔熻兘 ====================
+    
+    @handle_exception
+    async def collect_creator_data(self, date: Optional[str] = None) -> Dict[str, Any]:
+        """
+        閲囬泦鍒涗綔鑰呮暟鎹腑蹇冪殑鍏ㄩ儴鏍稿績鏁版嵁
+        
+        Args:
+            date: 閲囬泦鏃ユ湡锛岄粯璁ゅ綋澶?
+            
+        Returns:
+            缁撴瀯鍖栨暟鎹瓧鍏革紝鍖呭惈璐﹀彿姒傝銆佸唴瀹瑰垎鏋愩€佺矇涓濇暟鎹?
+        """
+        from .data_collector import collect_dashboard_data, collect_content_analysis_data, collect_fans_data
+        
+        logger.info("馃搳 寮€濮嬮噰闆嗗垱浣滆€呮暟鎹腑蹇冩暟鎹?..")
+        
+        try:
+            # 鍒涘缓娴忚鍣ㄩ┍鍔?
+            driver = self.browser_manager.create_driver()
+            
+            # 鍔犺浇cookies
+            cookies = self.cookie_manager.load_cookies()
+            cookie_result = self.browser_manager.load_cookies(cookies)
+            logger.info(f"馃崻 Cookies鍔犺浇缁撴灉: {cookie_result}")
+            
+            # 閲囬泦缁撴灉
+            result = {
+                "success": True,
+                "collect_time": datetime.now().isoformat(),
+                "date": date or datetime.now().strftime("%Y-%m-%d"),
+                "data": {}
+            }
+            
+            try:
+                # 閲囬泦璐﹀彿姒傝鏁版嵁
+                logger.info("馃彔 寮€濮嬮噰闆嗚处鍙锋瑙堟暟鎹?..")
+                dashboard_data = collect_dashboard_data(driver, date)
+                result["data"]["dashboard"] = dashboard_data
+                
+                # 绛夊緟闂撮殧锛岄伒瀹堥噰闆嗚鑼?
+                await asyncio.sleep(3)
+                
+                # 閲囬泦鍐呭鍒嗘瀽鏁版嵁
+                logger.info("馃搳 寮€濮嬮噰闆嗗唴瀹瑰垎鏋愭暟鎹?..")
+                content_data = collect_content_analysis_data(driver, date)
+                result["data"]["content_analysis"] = content_data
+                
+                # 绛夊緟闂撮殧
+                await asyncio.sleep(3)
+                
+                # 閲囬泦绮変笣鏁版嵁
+                logger.info("馃懃 寮€濮嬮噰闆嗙矇涓濇暟鎹?..")
+                fans_data = collect_fans_data(driver, date)
+                result["data"]["fans"] = fans_data
+                
+                logger.info("鉁?鍒涗綔鑰呮暟鎹噰闆嗗畬鎴?)
+                
+            except Exception as e:
+                logger.error(f"鉂?鏁版嵁閲囬泦杩囩▼鍑洪敊: {e}")
+                result["success"] = False
+                result["error"] = str(e)
+                
+        except Exception as e:
+            logger.error(f"鉂?鍒濆鍖栨暟鎹噰闆嗙幆澧冨け璐? {e}")
+            return {"success": False, "error": str(e)}
+        finally:
+            # 纭繚娴忚鍣ㄨ鍏抽棴
+            self.browser_manager.close_driver()
+        
+        return result
+    
+    @handle_exception
+    async def collect_dashboard_data(self, date: Optional[str] = None, save_data: bool = True) -> Dict[str, Any]:
+        """
+        閲囬泦璐﹀彿姒傝鏁版嵁
+        
+        Args:
+            date: 閲囬泦鏃ユ湡锛岄粯璁ゅ綋澶?
+            save_data: 鏄惁淇濆瓨鏁版嵁鍒板瓨鍌?
+            
+        Returns:
+            璐﹀彿姒傝鏁版嵁瀛楀吀
+        """
+        from .data_collector.dashboard import collect_dashboard_data
+        
+        logger.info("馃彔 寮€濮嬮噰闆嗚处鍙锋瑙堟暟鎹?..")
+        
+        try:
+            driver = self.browser_manager.create_driver()
+            cookies = self.cookie_manager.load_cookies()
+            self.browser_manager.load_cookies(cookies)
+            
+            result = await collect_dashboard_data(driver, date, save_data)
+            
+        except Exception as e:
+            logger.error(f"鉂?閲囬泦璐﹀彿姒傝鏁版嵁澶辫触: {e}")
+            return {"success": False, "error": str(e)}
+        finally:
+            self.browser_manager.close_driver()
+        
+        return result
+    
+    @handle_exception
+    async def collect_content_analysis_data(self, date: Optional[str] = None, 
+                                               limit: int = 50, save_data: bool = True) -> Dict[str, Any]:
+        """
+        閲囬泦鍐呭鍒嗘瀽鏁版嵁
+        
+        Args:
+            date: 閲囬泦鏃ユ湡锛岄粯璁ゅ綋澶?
+            limit: 鏈€澶ч噰闆嗙瑪璁版暟閲?
+            save_data: 鏄惁淇濆瓨鏁版嵁鍒板瓨鍌?
+            
+        Returns:
+            鍐呭鍒嗘瀽鏁版嵁瀛楀吀
+        """
+        from .data_collector.content_analysis import collect_content_analysis_data
+        
+        logger.info("馃搳 寮€濮嬮噰闆嗗唴瀹瑰垎鏋愭暟鎹?..")
+        
+        try:
+            driver = self.browser_manager.create_driver()
+            cookies = self.cookie_manager.load_cookies()
+            self.browser_manager.load_cookies(cookies)
+            
+            result = await collect_content_analysis_data(driver, date, limit, save_data)
+            
+        except Exception as e:
+            logger.error(f"鉂?閲囬泦鍐呭鍒嗘瀽鏁版嵁澶辫触: {e}")
+            return {"success": False, "error": str(e)}
+        finally:
+            self.browser_manager.close_driver()
+        
+        return result
+    
+    @handle_exception
+    async def collect_fans_data(self, date: Optional[str] = None, save_data: bool = True) -> Dict[str, Any]:
+        """
+        閲囬泦绮変笣鏁版嵁
+        
+        Args:
+            date: 閲囬泦鏃ユ湡锛岄粯璁ゅ綋澶?
+            save_data: 鏄惁淇濆瓨鏁版嵁鍒板瓨鍌?
+            
+        Returns:
+            绮変笣鏁版嵁瀛楀吀
+        """
+        from .data_collector.fans import collect_fans_data
+        
+        logger.info("馃懃 寮€濮嬮噰闆嗙矇涓濇暟鎹?..")
+        
+        try:
+            driver = self.browser_manager.create_driver()
+            cookies = self.cookie_manager.load_cookies()
+            self.browser_manager.load_cookies(cookies)
+            
+            result = await collect_fans_data(driver, date, save_data)
+            
+        except Exception as e:
+            logger.error(f"鉂?閲囬泦绮変笣鏁版嵁澶辫触: {e}")
+            return {"success": False, "error": str(e)}
+        finally:
+            self.browser_manager.close_driver()
+        
+        return result
+    
+    @handle_exception
+    async def collect_note_detail_data(self, note_title: str) -> Dict[str, Any]:
+        """
+        閲囬泦鍗曠瘒绗旇鐨勮缁嗘暟鎹?
+        
+        Args:
+            note_title: 绗旇鏍囬锛堢敤浜庡畾浣嶏級
+            
+        Returns:
+            绗旇璇︾粏鏁版嵁瀛楀吀
+        """
+        from .data_collector.content_analysis import collect_note_detail_data
+        
+        logger.info(f"馃搵 寮€濮嬮噰闆嗙瑪璁拌缁嗘暟鎹? {note_title}")
+        
+        try:
+            driver = self.browser_manager.create_driver()
+            cookies = self.cookie_manager.load_cookies()
+            self.browser_manager.load_cookies(cookies)
+            
+            # 鍏堣闂唴瀹瑰垎鏋愰〉闈?
+            driver.get("https://creator.xiaohongshu.com/statistics/data-analysis")
+            await asyncio.sleep(3)
+            
+            result = collect_note_detail_data(driver, note_title)
+            
+        except Exception as e:
+            logger.error(f"鉂?閲囬泦绗旇璇︾粏鏁版嵁澶辫触: {e}")
+            return {"success": False, "error": str(e)}
+        finally:
+            self.browser_manager.close_driver()
+        
+        return result
+
+
+# 渚挎嵎鍑芥暟
+def create_xhs_client(config: XHSConfig) -> XHSClient:
+    """
+    鍒涘缓灏忕孩涔﹀鎴风鐨勪究鎹峰嚱鏁?
+    
+    Args:
+        config: 閰嶇疆绠＄悊鍣ㄥ疄渚?
+        
+    Returns:
+        灏忕孩涔﹀鎴风瀹炰緥
+    """
+    return XHSClient(config) 
+
+

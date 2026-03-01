@@ -23,22 +23,47 @@ class XHSConfig:
     def __init__(self, env_file_path: Optional[str] = None):
         """
         初始化配置管理器
-        
+
         Args:
             env_file_path: 环境变量文件路径，默认为当前目录下的.env
         """
-        self.env_file_path = env_file_path or ".env"
+        self.toolkit_home = self._detect_toolkit_home()
+        self.env_file_path = self._resolve_path(env_file_path or ".env")
         self._load_environment_variables()
         self._init_config_values()
+
+    def _detect_toolkit_home(self) -> Path:
+        """
+        Detect toolkit home directory.
+        Priority:
+        1. XHS_TOOLKIT_HOME environment variable
+        2. Project root inferred from current file location
+        """
+        toolkit_home = os.getenv("XHS_TOOLKIT_HOME", "").strip()
+        if toolkit_home:
+            return Path(toolkit_home).expanduser().resolve()
+
+        # src/core/config.py -> project root is two levels up from src/core
+        return Path(__file__).resolve().parents[2]
+
+    def _resolve_path(self, path_value: str) -> str:
+        """Resolve path to absolute path based on toolkit home."""
+        raw = (path_value or "").strip()
+        if not raw:
+            return str(self.toolkit_home)
+
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = self.toolkit_home / path
+        return str(path.resolve())
     
     def _load_environment_variables(self) -> None:
         """加载环境变量配置"""
         try:
             # 检查.env文件是否存在
             if not os.path.exists(self.env_file_path):
-                print(f"⚠️ 未找到配置文件: {self.env_file_path}")
-                print("💡 程序将使用默认配置运行，建议创建配置文件以实现自定义设置")
-                print()
+                logger.warning(f"⚠️ 未找到配置文件: {self.env_file_path}")
+                logger.warning("💡 程序将使用默认配置运行，建议创建配置文件以实现自定义设置")
             
             # 加载.env文件
             load_dotenv(self.env_file_path)
@@ -59,22 +84,34 @@ class XHSConfig:
         self.server_port = int(os.getenv("SERVER_PORT", "8000"))
         
         # 文件路径配置
-        self.cookies_file = os.getenv("COOKIES_FILE", "xhs_cookies.json")
-        self.cookies_dir = os.path.dirname(self.cookies_file) or "."
+        self.cookies_file = self._resolve_path(os.getenv("COOKIES_FILE", "xhs_cookies.json"))
+        self.cookies_dir = str(Path(self.cookies_file).parent)
         
         # 日志配置
         self.log_level = os.getenv("LOG_LEVEL", "INFO").upper()
-        self.log_file = os.getenv("LOG_FILE", "xhs_toolkit.log")
+        self.log_file = self._resolve_path(os.getenv("LOG_FILE", "xhs_toolkit.log"))
         
         # 浏览器选项
         self.disable_images = os.getenv("DISABLE_IMAGES", "false").lower() == "true"
         self.debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
         self.headless = os.getenv("HEADLESS", "false").lower() == "true"  # 无头浏览器模式
+        self.chrome_user_data_dir = self._resolve_path(
+            os.getenv("CHROME_USER_DATA_DIR", ".chrome-profile")
+        )
         
         # 远程浏览器连接配置
         self.enable_remote_browser = os.getenv("ENABLE_REMOTE_BROWSER", "false").lower() == "true"
         self.remote_browser_host = os.getenv("REMOTE_BROWSER_HOST", "localhost")
         self.remote_browser_port = int(os.getenv("REMOTE_BROWSER_PORT", "9222"))
+
+        # AI媒体生成配置
+        self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
+        self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        self.openai_image_model = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1")
+        self.openai_video_model = os.getenv("OPENAI_VIDEO_MODEL", "sora-2")
+        self.ai_media_output_dir = self._resolve_path(
+            os.getenv("AI_MEDIA_OUTPUT_DIR", "temp_images/ai_generated")
+        )
         
         # 其他配置
         self.timeout = int(os.getenv("TIMEOUT", "30"))
@@ -236,6 +273,8 @@ DISABLE_IMAGES=false
 DEBUG_MODE=false
 # 无头浏览器模式（true=启用无头模式，false=显示浏览器界面）
 HEADLESS=false
+# Chrome 用户数据目录（用于持久化缓存/cookies；相对路径按 XHS_TOOLKIT_HOME 解析）
+CHROME_USER_DATA_DIR=.chrome-profile
 
 # 远程浏览器连接配置
 # 是否启用远程浏览器连接（true=连接远程浏览器，false=启动本地浏览器）
@@ -247,6 +286,13 @@ REMOTE_BROWSER_PORT=9222
 
 # 超时设置（秒）
 TIMEOUT=30
+
+# AI媒体生成配置（用于根据正文自动生成高质量图片/视频）
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_IMAGE_MODEL=gpt-image-1
+OPENAI_VIDEO_MODEL=sora-2
+AI_MEDIA_OUTPUT_DIR=temp_images/ai_generated
 """
         return content
     
@@ -271,6 +317,8 @@ TIMEOUT=30
             配置字典
         """
         return {
+            "toolkit_home": str(self.toolkit_home),
+            "env_file_path": self.env_file_path,
             "chrome_path": self.chrome_path,
             "chromedriver_path": self.chromedriver_path,
             "server_host": self.server_host,
@@ -282,10 +330,16 @@ TIMEOUT=30
             "disable_images": self.disable_images,
             "debug_mode": self.debug_mode,
             "headless": self.headless,
+            "chrome_user_data_dir": self.chrome_user_data_dir,
             "enable_remote_browser": self.enable_remote_browser,
             "remote_browser_host": self.remote_browser_host,
             "remote_browser_port": self.remote_browser_port,
             "timeout": self.timeout,
+            "openai_api_key_configured": bool(self.openai_api_key),
+            "openai_base_url": self.openai_base_url,
+            "openai_image_model": self.openai_image_model,
+            "openai_video_model": self.openai_video_model,
+            "ai_media_output_dir": self.ai_media_output_dir,
             "platform": platform.system(),
             "python_version": platform.python_version()
         }

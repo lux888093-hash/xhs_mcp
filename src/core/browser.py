@@ -6,6 +6,7 @@
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -155,8 +156,11 @@ class ChromeDriverManager:
         # 窗口大小
         chrome_options.add_argument('--window-size=1920,1080')
 
-        # 添加文件保存位置
-        chrome_options.add_argument(f'--user-data-dir=/home/seluser/google-chrome-data')
+        # Use persistent Chrome user-data-dir to keep cache/cookies across runs.
+        profile_dir = Path(self.config.chrome_user_data_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        chrome_options.add_argument(f'--user-data-dir={profile_dir}')
+        logger.debug(f"使用Chrome配置目录: {profile_dir}")
         
         # 调试选项
         if self.config.debug_mode:

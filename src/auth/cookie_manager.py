@@ -214,6 +214,197 @@ class CookieManager:
             except Exception as e:
                 logger.warning(f"⚠️ 关闭浏览器时出错: {e}")
     
+    @staticmethod
+    def _merge_cookie_lists(cookie_groups: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Merge multiple cookie lists by (name, domain, path)."""
+        merged: Dict[tuple, Dict[str, Any]] = {}
+        for group in cookie_groups or []:
+            for cookie in group or []:
+                name = cookie.get("name")
+                if not name:
+                    continue
+                domain = cookie.get("domain", "")
+                path = cookie.get("path", "/")
+                key = (name, domain, path)
+                merged[key] = cookie
+        return list(merged.values())
+
+    @staticmethod
+    def _clear_current_site_session(driver) -> None:
+        """Clear cookies/storage for current site to avoid cookie-based auto-login."""
+        try:
+            driver.delete_all_cookies()
+        except Exception:
+            pass
+        try:
+            driver.execute_script("window.localStorage.clear(); window.sessionStorage.clear();")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _wait_for_domain_login(
+        driver,
+        domain_keyword: str,
+        timeout_seconds: int,
+        login_keywords: Optional[List[str]] = None,
+        min_cookie_count: int = 1,
+    ) -> bool:
+        """Wait until browser leaves login page for target domain and has cookies."""
+        login_keywords = login_keywords or ["login", "signin", "passport", "auth"]
+        start_time = time.time()
+
+        while time.time() - start_time < timeout_seconds:
+            current_url = str(driver.current_url or "").lower()
+            if domain_keyword.lower() in current_url:
+                is_login_page = any(keyword in current_url for keyword in login_keywords)
+                if not is_login_page:
+                    try:
+                        cookies = driver.get_cookies() or []
+                    except Exception:
+                        cookies = []
+                    if len(cookies) >= max(1, int(min_cookie_count or 1)):
+                        return True
+            time.sleep(2)
+        return False
+
+    @handle_exception
+    def relogin_for_account_switch(
+        self,
+        creator_timeout_seconds: int = 240,
+        web_timeout_seconds: int = 240,
+    ) -> Dict[str, Any]:
+        """
+        Re-login flow for account switching:
+        1) Open creator-center login page and wait user login (without loading local cookies)
+        2) Open Xiaohongshu web login page and wait user login
+        3) Collect and merge cookies from both sides, then save to local cookie file
+        """
+        creator_timeout_seconds = max(30, int(creator_timeout_seconds or 240))
+        web_timeout_seconds = max(30, int(web_timeout_seconds or 240))
+
+        creator_login_url = "https://creator.xiaohongshu.com/login"
+        creator_home_url = "https://creator.xiaohongshu.com/new/home"
+        web_login_url = "https://www.xiaohongshu.com/login"
+        web_home_url = "https://www.xiaohongshu.com/"
+
+        logger.info("🔄 开始执行切号重登流程（创作者中心 -> 小红书官网）")
+        logger.info("🧹 本流程不会加载本地 cookies，会清理当前站点会话后再登录")
+
+        creator_cookies_stage1: List[Dict[str, Any]] = []
+        creator_cookies_stage2: List[Dict[str, Any]] = []
+        web_cookies: List[Dict[str, Any]] = []
+
+        try:
+            driver = self.browser_manager.create_driver()
+
+            # Stage 1: creator-center login
+            logger.info(f"🌐 打开创作者中心登录页: {creator_login_url}")
+            driver.get(creator_login_url)
+            time.sleep(2)
+            self._clear_current_site_session(driver)
+            driver.get(creator_login_url)
+
+            logger.info("⏳ 请在浏览器中完成创作者中心登录...")
+            creator_logged_in = self._wait_for_domain_login(
+                driver,
+                domain_keyword="creator.xiaohongshu.com",
+                timeout_seconds=creator_timeout_seconds,
+            )
+            if not creator_logged_in:
+                return {
+                    "success": False,
+                    "message": f"创作者中心登录超时（{creator_timeout_seconds}秒）",
+                    "stage": "creator_login_timeout",
+                }
+
+            try:
+                creator_cookies_stage1 = driver.get_cookies() or []
+            except Exception:
+                creator_cookies_stage1 = []
+            logger.info(f"✅ 创作者中心登录完成，捕获 cookies: {len(creator_cookies_stage1)}")
+
+            # Stage 2: web login
+            logger.info(f"🌐 打开小红书官网登录页: {web_login_url}")
+            driver.get(web_login_url)
+            time.sleep(2)
+            self._clear_current_site_session(driver)
+            driver.get(web_login_url)
+
+            logger.info("⏳ 请在浏览器中完成小红书官网登录...")
+            web_logged_in = self._wait_for_domain_login(
+                driver,
+                domain_keyword="xiaohongshu.com",
+                timeout_seconds=web_timeout_seconds,
+            )
+            if not web_logged_in:
+                return {
+                    "success": False,
+                    "message": f"小红书官网登录超时（{web_timeout_seconds}秒）",
+                    "stage": "web_login_timeout",
+                }
+
+            # Collect web cookies
+            try:
+                driver.get(web_home_url)
+                time.sleep(2)
+                web_cookies = driver.get_cookies() or []
+            except Exception:
+                web_cookies = []
+            logger.info(f"✅ 小红书官网登录完成，捕获 cookies: {len(web_cookies)}")
+
+            # Revisit creator center once more to capture refreshed creator cookies after web login
+            try:
+                driver.get(creator_home_url)
+                time.sleep(2)
+                creator_cookies_stage2 = driver.get_cookies() or []
+            except Exception:
+                creator_cookies_stage2 = []
+            logger.info(f"✅ 二次采集创作者中心 cookies: {len(creator_cookies_stage2)}")
+
+            merged_cookies = self._merge_cookie_lists(
+                [creator_cookies_stage1, web_cookies, creator_cookies_stage2]
+            )
+            if not merged_cookies:
+                return {
+                    "success": False,
+                    "message": "登录流程完成但未采集到任何 cookies",
+                    "stage": "collect_failed",
+                }
+
+            validation_result = self._validate_critical_cookies(merged_cookies)
+            save_success = self._save_cookies_to_file(merged_cookies, validation_result)
+            if not save_success:
+                return {
+                    "success": False,
+                    "message": "cookies 保存失败",
+                    "stage": "save_failed",
+                    "cookies_collected": len(merged_cookies),
+                }
+
+            return {
+                "success": True,
+                "message": "账号重登完成，已更新并保存全量 cookies",
+                "stage": "completed",
+                "creator_cookies_stage1": len(creator_cookies_stage1),
+                "web_cookies": len(web_cookies),
+                "creator_cookies_stage2": len(creator_cookies_stage2),
+                "merged_cookies": len(merged_cookies),
+                "critical_cookies_found": validation_result.get("found_critical", []),
+                "cookies_file": str(self.config.cookies_file),
+            }
+        except Exception as e:
+            logger.error(f"❌ 切号重登流程失败: {e}")
+            return {
+                "success": False,
+                "message": f"切号重登流程失败: {str(e)}",
+                "stage": "error",
+            }
+        finally:
+            try:
+                self.browser_manager.close_driver()
+            except Exception:
+                pass
+
     def _wait_for_login_completion(self, driver, timeout_seconds: int) -> bool:
         """
         等待用户登录完成（改进的自动检测逻辑）

@@ -12,6 +12,7 @@ import argparse
 import json
 import time
 import asyncio
+import subprocess
 from pathlib import Path
 
 # 导入重构后的模块
@@ -26,6 +27,37 @@ from src.utils.text_utils import safe_print
 from src.cli.manual_commands import manual_command, add_manual_parser
 
 logger = get_logger(__name__)
+
+
+def _find_windows_listening_pids(port: int) -> list[str]:
+    """Find Windows PIDs that are listening on the given TCP port."""
+    try:
+        result = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False
+        )
+    except Exception:
+        return []
+
+    pids: set[str] = set()
+    port_token = f":{port}"
+    for raw_line in result.stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("TCP"):
+            continue
+        if "LISTENING" not in line or port_token not in line:
+            continue
+        parts = line.split()
+        if parts:
+            pid = parts[-1]
+            if pid.isdigit():
+                pids.add(pid)
+
+    return sorted(pids, key=int)
 
 def print_banner():
     """打印工具横幅"""
@@ -150,25 +182,28 @@ def server_command(action: str, port: int = 8000, host: str = "0.0.0.0") -> bool
         safe_print("🛑 正在停止MCP服务器...")
         
         try:
-            import subprocess
             import signal
             
-            # 查找MCP服务器进程
-            result = subprocess.run(
-                ["ps", "aux"] if os.name != 'nt' else ["tasklist"],
-                capture_output=True,
-                text=True
-            )
-            
-            mcp_processes = []
-            search_terms = ['xhs_mcp_server', 'xhs_toolkit.py']
-            
-            for line in result.stdout.split('\n'):
-                if any(term in line for term in search_terms) and 'grep' not in line:
-                    parts = line.split()
-                    if len(parts) > 1:
-                        pid = parts[1] if os.name != 'nt' else parts[1]
-                        mcp_processes.append(pid)
+            if os.name == 'nt':
+                # On Windows, tasklist does not include command lines.
+                # Identify the server process by listening port instead.
+                mcp_processes = _find_windows_listening_pids(port)
+            else:
+                # 查找MCP服务器进程
+                result = subprocess.run(
+                    ["ps", "aux"],
+                    capture_output=True,
+                    text=True
+                )
+                
+                mcp_processes = []
+                search_terms = ['xhs_mcp_server', 'xhs_toolkit.py']
+                
+                for line in result.stdout.split('\n'):
+                    if any(term in line for term in search_terms) and 'grep' not in line:
+                        parts = line.split()
+                        if len(parts) > 1:
+                            mcp_processes.append(parts[1])
             
             if not mcp_processes:
                 safe_print("❌ 未找到运行中的MCP服务器")
@@ -216,10 +251,19 @@ def server_command(action: str, port: int = 8000, host: str = "0.0.0.0") -> bool
         safe_print("🔍 检查MCP服务器状态...")
         
         try:
-            import subprocess
-            
+            if os.name == 'nt':
+                mcp_pids = _find_windows_listening_pids(port)
+                if mcp_pids:
+                    safe_print(f"✅ 找到 {len(mcp_pids)} 个运行中的MCP服务器:")
+                    for pid in mcp_pids:
+                        print(f"   - 进程ID: {pid}")
+                    return True
+
+                safe_print("❌ 未找到运行中的MCP服务器")
+                return False
+
             result = subprocess.run(
-                ["ps", "aux"] if os.name != 'nt' else ["tasklist"],
+                ["ps", "aux"],
                 capture_output=True,
                 text=True
             )
@@ -236,7 +280,7 @@ def server_command(action: str, port: int = 8000, host: str = "0.0.0.0") -> bool
                 for proc in mcp_processes:
                     parts = proc.split()
                     pid = parts[1] if len(parts) > 1 else "unknown"
-                    print(f"   • 进程ID: {pid}")
+                    print(f"   - 进程ID: {pid}")
             else:
                 safe_print("❌ 未找到运行中的MCP服务器")
             
@@ -392,8 +436,9 @@ def main():
     """主入口函数"""
     print_banner()
     
-    # 设置日志
-    setup_logger()
+    # 按配置初始化日志，避免受当前工作目录影响
+    base_config = XHSConfig()
+    setup_logger(base_config.log_level, base_config.log_file)
     
     parser = argparse.ArgumentParser(description="小红书MCP工具包")
     subparsers = parser.add_subparsers(dest="command", help="可用命令")
