@@ -1,7 +1,7 @@
+
 # 📕 小红书创作者MCP工具包
 
-[![许可证](https://img.shields.io/github/license/aki66938/xhs-toolkit)](LICENSE)
-[![微信公众号](https://img.shields.io/badge/凯隐的无人化生产矩阵-公众号-bule?style=flat-square&logo=wechat)]((https://kayin-1253854796.cos.ap-shanghai.myqcloud.com/ownmedia/20250622023225261.jpg?imageSlim))
+[![许可证](https://img.shields.io/github/license/lux888093-hash/xhs_mcp)](LICENSE)
 
 一个强大的小红书自动化工具包，支持通过MCP协议与AI客户端（如Claude Desktop等）集成，实现与AI对话即可进行内容创作、发布及创作者数据分析。
 
@@ -137,8 +137,8 @@ services:
 
 ```bash
 # 克隆项目
-git clone https://github.com/aki66938/xhs-toolkit.git
-cd xhs-toolkit
+git clone https://github.com/lux888093-hash/xhs_mcp.git
+cd xhs_mcp
 
 # 运行（会自动安装依赖）
 ./xhs              # Mac/Linux
@@ -175,8 +175,8 @@ python install_deps.py  # 安装依赖向导
 
 ```bash
 # 克隆项目
-git clone https://github.com/aki66938/xhs-toolkit.git
-cd xhs-toolkit
+git clone https://github.com/lux888093-hash/xhs_mcp.git
+cd xhs_mcp
 
 # 使用uv安装依赖并运行
 uv sync
@@ -189,8 +189,8 @@ uv run python xhs_toolkit.py status  ## 验证工具是否可用
 
 ```bash
 # 克隆项目
-git clone https://github.com/aki66938/xhs-toolkit.git
-cd xhs-toolkit
+git clone https://github.com/lux888093-hash/xhs_mcp.git
+cd xhs_mcp
 
 # 创建虚拟环境（推荐）
 python -m venv venv
@@ -693,8 +693,8 @@ CHROME_PATH="/usr/bin/google-chrome"
 
 感谢所有为项目做出贡献的人！
 
-<a href="https://github.com/aki66938/xhs-toolkit/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=aki66938/xhs-toolkit" />
+<a href="https://github.com/lux888093-hash/xhs_mcp/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=lux888093-hash/xhs_mcp" />
 </a>
 
 如果您也想为项目做出贡献，欢迎提交 Pull Request 或 Issue！
